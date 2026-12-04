@@ -1,0 +1,69 @@
+# rakuda_tools/config/poses.yaml
+#
+# Joint lists are defined once here. A pose only needs `positions` per controller.
+# (The old per-pose `joints:` key is still accepted and takes precedence.)
+#
+# Per pose:
+#   move_time: seconds for the trajectory (also used as timeout base for grippers)
+#   unit:      rad (default) | deg  - applies to every position in the pose
+#   controllers: <controller_name>: {positions: [...], max_effort: <grippers only>}
+#
+# Notes:
+# - All controllers of a pose move in parallel. If arms must settle before the
+#   gripper closes, use two poses.
+# - Controllers that are not active are skipped (e.g. head_controller while
+#   head_motion_filter is running).
+
+controller_joints:
+  left_arm_controller:  [l_arm_joint1, l_arm_joint2, l_arm_joint3, l_arm_joint4, l_arm_joint5, l_arm_joint6]
+  right_arm_controller: [r_arm_joint1, r_arm_joint2, r_arm_joint3, r_arm_joint4, r_arm_joint5, r_arm_joint6]
+  head_controller:      [neck_yaw_joint, neck_pitch_joint]
+  torso_controller:     [waist_yaw_joint]
+
+poses:
+
+  home:
+    move_time: 3.0
+    controllers:
+      left_arm_controller:    {positions: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+      right_arm_controller:   {positions: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+      head_controller:        {positions: [0.0, 0.0]}
+      torso_controller:       {positions: [0.0]}
+      left_gripper_controller:  {positions: [0.0], max_effort: 1.5}
+      right_gripper_controller: {positions: [0.0], max_effort: 1.5}
+
+  pos1:
+    move_time: 1.0
+    controllers:
+      left_arm_controller:    {positions: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+      right_arm_controller:   {positions: [0.0, -0.29, -0.30, 1.74, 0.0, 0.0]}
+      head_controller:        {positions: [0.0, 0.0]}
+      torso_controller:       {positions: [0.0]}
+
+  pos2:
+    move_time: 0.5
+    controllers:
+      left_arm_controller:    {positions: [0.0, 0.29, 0.30, -1.74, 0.0, 0.0]}
+      right_arm_controller:   {positions: [0.0, -0.29, -0.30, 1.74, 0.0, 0.0]}
+      head_controller:        {positions: [0.0, 0.0]}
+      torso_controller:       {positions: [0.0]}
+
+  pos3:
+    move_time: 0.5
+    controllers:
+      left_arm_controller:    {positions: [0.0, 1.31, 0.0, -1.74, 0.0, 0.0]}
+      right_arm_controller:   {positions: [0.0, -1.31, 0.0, 1.74, 0.0, 0.0]}
+      head_controller:        {positions: [0.0, 0.0]}
+      torso_controller:       {positions: [0.0]}
+
+  close_gripper:
+    move_time: 0.5
+    controllers:
+      left_gripper_controller:  {positions: [0.0], max_effort: 1.5}
+      right_gripper_controller: {positions: [0.0], max_effort: 1.5}
+
+  open_gripper:
+    move_time: 0.5
+    controllers:
+      left_gripper_controller:  {positions: [0.60], max_effort: 1.5}
+      right_gripper_controller: {positions: [-0.60], max_effort: 1.5}

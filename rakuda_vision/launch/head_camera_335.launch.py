@@ -30,18 +30,23 @@ def generate_launch_description():
                 os.path.join(orbbec_launch_dir, 'gemini_330_series.launch.py')
             ),
             launch_arguments={
-                'color_width': '640',
-                'color_height': '480',
+                'color_width': '1280',
+                'color_height': '720',
                 'color_fps': '30',
                 'depth_width': '640',
                 'depth_height': '480',
                 'depth_fps': '30',
                 'device_preset': LaunchConfiguration('device_preset'),
-                'align_depth': 'true',
-                'spatial_filter': 'true',
-                'temporal_filter': 'true',
-                'hole_filling_filter': 'true',
+                'depth_registration': 'true',
+                'enable_spatial_filter': 'true',
+                'enable_temporal_filter': 'true',
+                'enable_hole_filling_filter': 'true',
+                'hole_filling_filter_mode': 'FILL_NEAREST',
+                'enable_frame_sync': 'true',
                 'publish_tf': 'false',
+                'point_cloud_decimation_filter_factor': '2',   # cloud a 640x360
+               
+
             }.items()
         )
     ])

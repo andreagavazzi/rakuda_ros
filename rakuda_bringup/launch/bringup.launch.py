@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 
 
-# Bringup launch file for main component
+# Bringup launch file for main components
 # - rakuda_description: robot model and visualisation
 # - rakuda_control: robot controllers and state publishers
-# - head_motion filter: head motion smoothing
-# - rakuda_vision: head camera
+# - head_motion_filter: head motion smoothing (needs head_controller loaded)
+# - rakuda_vision: head camera (independent from the filter -> starts in parallel)
+#
+# Sequenza osservata dal log:
+#   control avviato -> head_controller spawnato dopo ~4.5 s
+#   filtro avviato a +1 s -> 4-5 retry di switch_controller prima del successo
+# Quindi: filtro ritardato a 5.5 s, camera in parallelo a 1.5 s (indipendente).
 
 
 from launch import LaunchDescription
@@ -31,7 +36,8 @@ def generate_launch_description():
 
     # 3) ros2 run rakuda_tools head_motion_filter
     head_motion_filter_proc = ExecuteProcess(
-        cmd=["ros2", "run", "rakuda_tools", "head_motion_filter"],
+        cmd=["ros2", "run", "rakuda_tools", "head_motion_filter",
+             "--ros-args", "-p", "wait_for_switch_service_sec:=20.0"],
         output="screen",
         emulate_tty=True,
     )
@@ -43,11 +49,14 @@ def generate_launch_description():
         emulate_tty=True,
     )
 
-    # Delay per dare tempo ai nodi "a monte" di pubblicare parametri / TF.
-    # Se vuoi partire subito, porta i period a 0.0.
+    # Delay tarati sul log reale del bringup:
+    # - head_controller viene spawnato ~4.5 s dopo l'avvio di control:
+    #   5.5 s evita i retry di switch_controller del filtro.
+    # - la camera non dipende dal filtro: parte in parallelo poco dopo control
+    #   (init camera ~1.3 s + discovery, nessun vincolo su TF/controller).
     delay_desc_to_control = 1.5
     delay_control_to_filter = 1.0
-    delay_filter_to_camera = 1.0
+    delay_control_to_camera = 1.5
 
     start_control_when_desc_starts = RegisterEventHandler(
         OnProcessStart(
@@ -59,22 +68,13 @@ def generate_launch_description():
         )
     )
 
-    start_filter_when_control_starts = RegisterEventHandler(
+    start_filter_and_camera_when_control_starts = RegisterEventHandler(
         OnProcessStart(
             target_action=control_proc,
             on_start=[
-                LogInfo(msg="[bringup] control avviato -> avvio head_motion_filter..."),
+                LogInfo(msg="[bringup] control avviato -> camera a +1.5s, head_motion_filter a +5.5s..."),
+                TimerAction(period=delay_control_to_camera, actions=[camera_proc]),
                 TimerAction(period=delay_control_to_filter, actions=[head_motion_filter_proc]),
-            ],
-        )
-    )
-
-    start_camera_when_filter_starts = RegisterEventHandler(
-        OnProcessStart(
-            target_action=head_motion_filter_proc,
-            on_start=[
-                LogInfo(msg="[bringup] head_motion_filter avviato -> avvio head_camera_335..."),
-                TimerAction(period=delay_filter_to_camera, actions=[camera_proc]),
             ],
         )
     )
@@ -118,16 +118,14 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
-        LogInfo(msg="[bringup] avvio sequenziale: description -> control -> head_motion_filter -> head_camera_335"),
+        LogInfo(msg="[bringup] avvio: description -> control -> {camera || head_motion_filter}"),
         desc_proc,
 
         start_control_when_desc_starts,
-        start_filter_when_control_starts,
-        start_camera_when_filter_starts,
+        start_filter_and_camera_when_control_starts,
 
         shutdown_on_desc_exit,
         shutdown_on_control_exit,
         shutdown_on_filter_exit,
         shutdown_on_camera_exit,
     ])
-

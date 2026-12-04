@@ -1,6 +1,5 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
-from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
@@ -11,7 +10,7 @@ def generate_launch_description():
     # --- Percorsi share ---
     pkg_share = get_package_share_directory('face_detection')
 
-    default_model = os.path.join(pkg_share, 'models', 'yolov8n-face.pt')
+    default_model = os.path.join(pkg_share, 'models', 'yolov8n-face.engine')
 
     # --- Argomenti lanciabili ---
     input_topic      = LaunchConfiguration('input_topic')
@@ -26,19 +25,18 @@ def generate_launch_description():
         DeclareLaunchArgument('input_topic',      default_value='/camera/color/image_raw',
                               description='Topic immagine rgb'),
         DeclareLaunchArgument('model_path',       default_value=default_model,
-                              description='Percorso al file .pt del modello face (nel share del package)'),
+                              description='Percorso al modello (.engine TensorRT o .pt PyTorch)'),
         DeclareLaunchArgument('imgsz',            default_value='640',
-                              description='Dimensione lato immagine per YOLO'),
+                              description='Dimensione lato immagine per YOLO (l\'engine e\' compilato a 640: non cambiare senza rigenerarlo)'),
         DeclareLaunchArgument('conf',             default_value='0.35',
                               description='Soglia confidenza detections'),
         DeclareLaunchArgument('visualize',        default_value='true',
-                              description='Disegna bbox sull’immagine annotata'),
+                              description='Disegna bbox sull\'immagine annotata'),
         DeclareLaunchArgument('max_det',          default_value='10',
                               description='Numero massimo di facce per frame'),
         DeclareLaunchArgument('process_every_n',  default_value='1',
                               description='Elabora 1 frame ogni N'),
     ]
-
 
     # --- Nodo YOLO face ---
     face_node = Node(
@@ -57,4 +55,4 @@ def generate_launch_description():
         }]
     )
 
-    return LaunchDescription(decl_args + [orbbec_launch, face_node])
+    return LaunchDescription(decl_args + [face_node])

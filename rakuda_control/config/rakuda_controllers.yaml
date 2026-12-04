@@ -1,7 +1,7 @@
 controller_manager:
   ros__parameters:
     use_sim_time: False
-    update_rate: 100 #Hz
+    update_rate: 50 #Hz
 
     torso_controller:
       type: joint_trajectory_controller/JointTrajectoryController

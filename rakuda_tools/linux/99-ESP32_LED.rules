@@ -1,0 +1,11 @@
+# ESP32-S3-Matrix (bocca, 8x8 RGB LED): porta stabile
+SUBSYSTEM=="tty", ATTRS{serial}=="A0:F2:62:EC:3A:2C", \
+  ENV{ID_MM_DEVICE_IGNORE}="1", \
+  SYMLINK+="ttyESP32_LED"
+
+# Disabilita autosuspend sul device USB
+SUBSYSTEM=="usb", ATTRS{serial}=="A0:F2:62:EC:3A:2C", \
+  TEST=="power/control", ATTR{power/control}="on"
+SUBSYSTEM=="usb", ATTRS{serial}=="A0:F2:62:EC:3A:2C", \
+  TEST=="power/autosuspend", ATTR{power/autosuspend}="-1"
+

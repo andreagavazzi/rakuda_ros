@@ -10,86 +10,86 @@ default_acceleration_scaling_factor: 0.1
 joint_limits:
   l_arm_joint1:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 1.5
+    has_acceleration_limits: true
+    max_acceleration: 3.0
   l_arm_joint2:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 1.5
+    has_acceleration_limits: true
+    max_acceleration: 3.0
   l_arm_joint3:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 1.5
+    has_acceleration_limits: true
+    max_acceleration: 3.0
   l_arm_joint4:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 1.5
+    has_acceleration_limits: true
+    max_acceleration: 3.0
   l_arm_joint5:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 4.0
   l_arm_joint6:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 4.0
   l_gripper_joint:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 4.0
   neck_pitch_joint:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 6.0
   neck_yaw_joint:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 6.0
   r_arm_joint1:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 1.5
+    has_acceleration_limits: true
+    max_acceleration: 3.0
   r_arm_joint2:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 1.5
+    has_acceleration_limits: true
+    max_acceleration: 3.0
   r_arm_joint3:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 1.5
+    has_acceleration_limits: true
+    max_acceleration: 3.0
   r_arm_joint4:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 1.5
+    has_acceleration_limits: true
+    max_acceleration: 3.0
   r_arm_joint5:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 4.0
   r_arm_joint6:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 4.0
   r_gripper_joint:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 4.0
   waist_yaw_joint:
     has_velocity_limits: true
-    max_velocity: 4.7999999999999998
-    has_acceleration_limits: false
-    max_acceleration: 0
+    max_velocity: 1.0
+    has_acceleration_limits: true
+    max_acceleration: 2.0

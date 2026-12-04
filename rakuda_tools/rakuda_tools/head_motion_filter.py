@@ -19,35 +19,33 @@ Startup controller switch (optional, enabled by default):
 Core features:
 - Startup state machine: WAIT_SWITCH -> WAIT_JS -> HOMING -> TRACKING (HOMING optional)
 - 1st order smoothing (tau) + velocity clamp + acceleration clamp
-- Optional clamp to URDF kinematic joint limits (NOT ros2_control joints)
+- Clamp to URDF kinematic joint limits (NOT ros2_control joints) with a safety margin
 - Optional target timeout behavior (hold/home)
-- Graceful shutdown (Ctrl+C) without rclpy waitset errors
+- Shutdown sequence (Ctrl+C / SIGTERM): home the head, hold, restore controllers
 """
 
 import math
-import re
 import signal
+import time
 import xml.etree.ElementTree as ET
 
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.signals import SignalHandlerOptions
 
 from std_msgs.msg import Float64MultiArray
 from std_msgs.msg import String as StringMsg
 from sensor_msgs.msg import JointState
 
-from rcl_interfaces.srv import GetParameters
-from rcl_interfaces.msg import ParameterType
-
 from builtin_interfaces.msg import Duration
 
 try:
     # ros2_control
-    from controller_manager_msgs.srv import SwitchController
+    from controller_manager_msgs.srv import SwitchController, ListControllers
 except Exception:
     SwitchController = None
+    ListControllers = None
 
 
 def clamp(x, lo, hi):
@@ -63,7 +61,6 @@ def _duration_from_seconds(t: float) -> Duration:
         return d
     sec = int(t)
     nanosec = int((t - sec) * 1e9)
-    # Normalize
     if nanosec >= 1_000_000_000:
         sec += nanosec // 1_000_000_000
         nanosec = nanosec % 1_000_000_000
@@ -76,43 +73,6 @@ def _strip_xml_namespace(tag: str) -> str:
     return tag.split("}", 1)[1] if "}" in tag else tag
 
 
-def _parse_float_expr(s: str) -> float:
-    """
-    Parse numeric values from URDF/xacro.
-    Supports:
-      - "0.660"
-      - "${0.660}"
-      - "${radians(30)}"
-      - "${pi/6}"
-    """
-    s = s.strip()
-
-    # Fast path
-    try:
-        return float(s)
-    except Exception:
-        pass
-
-    # Strip ${...}
-    if s.startswith("${") and s.endswith("}"):
-        s = s[2:-1].strip()
-
-    allowed = {
-        "pi": math.pi,
-        "radians": math.radians,
-        "deg2rad": lambda d: d * math.pi / 180.0,
-        "abs": abs,
-        "min": min,
-        "max": max,
-    }
-
-    # safety filter
-    if not re.match(r"^[0-9\.\+\-\*\/\(\)\s,a-zA-Z_]+$", s):
-        raise ValueError(f"Unsupported numeric expression: {s}")
-
-    return float(eval(s, {"__builtins__": {}}, allowed))
-
-
 def _top_level_urdf_joints(root: ET.Element):
     """
     Return ONLY URDF kinematic joints: direct children of <robot>.
@@ -123,8 +83,9 @@ def _top_level_urdf_joints(root: ET.Element):
 
 def parse_joint_limits_from_urdf(urdf_xml: str, joint_name: str, *, debug_log=None):
     """
-    Returns (lower, upper) for the URDF kinematic joint (top-level).
-    Ignores ros2_control joints.
+    Returns (lower, upper) for the URDF kinematic joint (top-level), else None.
+    The URDF served by robot_state_publisher is already xacro-expanded,
+    so <limit> values are plain floats.
     """
     root = ET.fromstring(urdf_xml)
     joints = _top_level_urdf_joints(root)
@@ -133,48 +94,36 @@ def parse_joint_limits_from_urdf(urdf_xml: str, joint_name: str, *, debug_log=No
     if not matches:
         if debug_log:
             names = [j.attrib.get("name", "") for j in joints if j.attrib.get("name", "")]
-            similar = [n for n in names if joint_name in n or n in joint_name or "neck" in n]
+            similar = [n for n in names if joint_name in n or n in joint_name]
             debug_log(f"URDF joint '{joint_name}' not found among top-level joints. Similar: {similar[:30]}")
         return None
 
-    # If duplicates exist, pick first with usable limit
     for idx, j in enumerate(matches):
-        jtype = j.attrib.get("type", "")
-        if jtype == "continuous":
+        if j.attrib.get("type", "") == "continuous":
             continue
 
-        limit_el = None
-        for child in list(j):
-            if _strip_xml_namespace(child.tag) == "limit":
-                limit_el = child
-                break
+        limit_el = next((c for c in list(j) if _strip_xml_namespace(c.tag) == "limit"), None)
         if limit_el is None:
             continue
 
-        lower_s = limit_el.attrib.get("lower", None)
-        upper_s = limit_el.attrib.get("upper", None)
+        lower_s = limit_el.attrib.get("lower")
+        upper_s = limit_el.attrib.get("upper")
         if lower_s is None or upper_s is None:
             continue
 
         try:
-            lower = _parse_float_expr(lower_s)
-            upper = _parse_float_expr(upper_s)
-            if debug_log and len(matches) > 1:
-                debug_log(f"URDF joint '{joint_name}': using occurrence #{idx+1}/{len(matches)} with <limit>.")
-            return lower, upper
-        except Exception as e:
+            lower, upper = float(lower_s), float(upper_s)
+        except ValueError as e:
             if debug_log:
-                debug_log(
-                    f"URDF joint '{joint_name}' limit parse failed: lower='{lower_s}' upper='{upper_s}' err={e}"
-                )
+                debug_log(f"URDF joint '{joint_name}' limit parse failed: lower='{lower_s}' upper='{upper_s}' err={e}")
             continue
+
+        if debug_log and len(matches) > 1:
+            debug_log(f"URDF joint '{joint_name}': using occurrence #{idx+1}/{len(matches)} with <limit>.")
+        return lower, upper
 
     if debug_log:
         debug_log(f"URDF joint '{joint_name}' found {len(matches)} time(s) but none had a usable <limit>.")
-        for idx, j in enumerate(matches[:5]):
-            child_tags = [_strip_xml_namespace(c.tag) for c in list(j)]
-            debug_log(f"  occurrence #{idx+1}: type='{j.attrib.get('type','')}', children={child_tags}")
-
     return None
 
 
@@ -184,14 +133,13 @@ class HeadGimbalMotionFilter(Node):
 
     State machine:
       - WAIT_SWITCH: (optional) deactivate head_controller / activate head_position_controller
-      - WAIT_JS: wait for /joint_states so internal state starts from real pose
+      - WAIT_JS: wait for /joint_states so internal state starts from real pose (never publishes)
       - HOMING: (optional) move to home pose
       - TRACKING: follow /head_target (filtered + limited)
 
-    Optional URDF clamp:
-      - Reads robot_description from /robot_state_publisher/get_parameters
-        OR falls back to /robot_description topic.
-      - Extracts limits ONLY from URDF top-level joints (ignores ros2_control joints).
+    URDF clamp:
+      - Reads /robot_description (TRANSIENT_LOCAL), extracts limits ONLY from
+        URDF top-level joints, shrinks them by `limit_margin`.
     """
 
     def __init__(self):
@@ -200,8 +148,6 @@ class HeadGimbalMotionFilter(Node):
         # ---------------- Topics ----------------
         self.declare_parameter("joint_states_topic", "/joint_states")
         self.declare_parameter("target_topic", "/head_target")
-        # Default changed to the position controller command topic, as we now
-        # auto-switch to head_position_controller at startup (see parameters below).
         self.declare_parameter("command_topic", "/head_position_controller/commands")
 
         self.joint_states_topic = str(self.get_parameter("joint_states_topic").value)
@@ -235,6 +181,9 @@ class HeadGimbalMotionFilter(Node):
         self._next_switch_attempt_time = None
         self._switch_service_name = f"{self.controller_manager_ns}/switch_controller"
         self._switch_client = None
+        self._list_client = None
+        self._list_future = None
+        self._controllers_ready = False
 
         # ---------------- Motion params ----------------
         self.declare_parameter("rate_hz", 60.0)
@@ -251,7 +200,6 @@ class HeadGimbalMotionFilter(Node):
         self.declare_parameter("target_deadband_rad", 0.0)
         self.target_deadband = float(self.get_parameter("target_deadband_rad").value)
 
-        # Validate motion params (fail fast instead of silent clamping later)
         if self.rate_hz <= 0.0 or self.max_vel <= 0.0 or self.max_acc <= 0.0 \
                 or self.tau < 0.0 or self.target_deadband < 0.0:
             raise ValueError(
@@ -300,25 +248,25 @@ class HeadGimbalMotionFilter(Node):
         if self.on_target_timeout not in ("hold", "home"):
             self.on_target_timeout = "hold"
 
-        # ---------------- Optional URDF limits clamp ----------------
-        self.declare_parameter("clamp_to_urdf_limits", False)
-        self.declare_parameter("robot_state_publisher_node", "robot_state_publisher")
-        self.declare_parameter("robot_description_param", "robot_description")
+        # ---------------- URDF limits clamp ----------------
+        self.declare_parameter("clamp_to_urdf_limits", True)
+        self.declare_parameter("limit_margin", 0.05)          # rad, keeps servos off the hard stops
         self.declare_parameter("robot_description_topic", "/robot_description")
 
         self.clamp_to_urdf_limits = bool(self.get_parameter("clamp_to_urdf_limits").value)
-        self.robot_state_publisher_node = str(self.get_parameter("robot_state_publisher_node").value)
-        self.robot_description_param = str(self.get_parameter("robot_description_param").value)
+        self.limit_margin = float(self.get_parameter("limit_margin").value)
         self.robot_description_topic = str(self.get_parameter("robot_description_topic").value)
 
         # ---------------- Shutdown behavior ----------------
+        self.declare_parameter("home_on_shutdown", True)
         self.declare_parameter("publish_hold_on_shutdown", True)
+        self.home_on_shutdown = bool(self.get_parameter("home_on_shutdown").value)
         self.publish_hold_on_shutdown = bool(self.get_parameter("publish_hold_on_shutdown").value)
 
         # ---------------- Internal state ----------------
         self.dt_nominal = 1.0 / self.rate_hz
 
-        # joint_states cache (avoid msg.name.index every time)
+        # joint_states cache
         self._have_js = False
         self._js_yaw = 0.0
         self._js_pitch = 0.0
@@ -341,13 +289,7 @@ class HeadGimbalMotionFilter(Node):
         # phase
         self._t_start = self.get_clock().now()
         self._t_homing_start = None
-        # We optionally gate startup behind a ros2_control controller switch.
-        if self.auto_switch_controllers:
-            self._phase = "WAIT_SWITCH"
-        else:
-            # Always go through WAIT_JS so we init from the real pose and avoid
-            # a startup jump when home_on_start=False.
-            self._phase = "WAIT_JS"
+        self._phase = "WAIT_SWITCH" if self.auto_switch_controllers else "WAIT_JS"
 
         # timing for real dt
         self._last_tick_time = None
@@ -358,20 +300,28 @@ class HeadGimbalMotionFilter(Node):
         self.pitch_min = -math.inf
         self.pitch_max = +math.inf
         self._limits_loaded = False
+        self._urdf_sub = None
 
         # ---------------- ROS interfaces ----------------
         self.sub_js = self.create_subscription(JointState, self.joint_states_topic, self.on_joint_states, 10)
         self.sub_target = self.create_subscription(Float64MultiArray, self.target_topic, self.on_target, 10)
         self.pub_cmd = self.create_publisher(Float64MultiArray, self.command_topic, 10)
 
-        # Pre-allocated command message (avoid per-tick allocation in hot path).
-        # IMPORTANT: keep [yaw, pitch] order in sync with the controller's `joints:` list.
+        # Pre-allocated command message. Keep [yaw, pitch] order in sync with the controller.
         self._cmd_msg = Float64MultiArray()
         self._cmd_msg.data = [0.0, 0.0]
 
-        # URDF limits (optional)
+        # URDF limits from /robot_description (TRANSIENT_LOCAL: works even if
+        # robot_state_publisher started before us). Subscription dropped once loaded.
         if self.clamp_to_urdf_limits:
-            self._init_urdf_limits()
+            qos = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self._urdf_sub = self.create_subscription(
+                StringMsg, self.robot_description_topic, self._on_urdf_msg, qos
+            )
 
         # timer
         self.timer = self.create_timer(self.dt_nominal, self.tick)
@@ -382,11 +332,12 @@ class HeadGimbalMotionFilter(Node):
             f"| home_on_start={self.home_on_start} home={self.home_positions} tol={self.home_tol} "
             f"(home_max_vel={self.home_max_vel}) "
             f"| target_timeout={self.target_timeout}s on_timeout={self.on_target_timeout} "
-            f"| clamp_to_urdf_limits={self.clamp_to_urdf_limits} "
-            f"| auto_switch_controllers={self.auto_switch_controllers}"
+            f"| clamp_to_urdf_limits={self.clamp_to_urdf_limits} margin={self.limit_margin} "
+            f"| auto_switch_controllers={self.auto_switch_controllers} "
+            f"| home_on_shutdown={self.home_on_shutdown}"
         )
 
-        # Kick off controller switch (non-blocking). We gate the state machine in tick()
+        # Kick off controller switch (non-blocking). tick() gates the state machine
         # until the switch has completed (or a timeout is reached).
         if self.auto_switch_controllers:
             if SwitchController is None:
@@ -398,6 +349,8 @@ class HeadGimbalMotionFilter(Node):
                 self._enter_post_switch(self.get_clock().now())
             else:
                 self._switch_client = self.create_client(SwitchController, self._switch_service_name)
+                list_service_name = self._switch_service_name.rsplit("/", 1)[0] + "/list_controllers"
+                self._list_client = self.create_client(ListControllers, list_service_name)
                 now = self.get_clock().now()
                 self._switch_deadline = now.nanoseconds * 1e-9 + self.wait_for_switch_service_sec
                 self._next_switch_attempt_time = now.nanoseconds * 1e-9
@@ -414,56 +367,8 @@ class HeadGimbalMotionFilter(Node):
         return 0.0 if t is None else (now - t).nanoseconds * 1e-9
 
     # -------- URDF LIMITS --------
-    def _init_urdf_limits(self):
-        # Try remote param via standard GetParameters service; fallback to /robot_description topic.
-        if self._try_load_urdf_from_param_service():
-            self._limits_loaded = True
-            return
-
-        qos = QoSProfile(
-            depth=1,
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-        )
-        self._urdf_sub = self.create_subscription(
-            StringMsg, self.robot_description_topic, self._on_urdf_msg, qos
-        )
-        self.get_logger().info(f"URDF limits: param service not available, waiting on {self.robot_description_topic} ...")
-
-    def _try_load_urdf_from_param_service(self) -> bool:
-        service_name = f"/{self.robot_state_publisher_node}/get_parameters"
-        client = self.create_client(GetParameters, service_name)
-
-        if not client.wait_for_service(timeout_sec=0.8):
-            return False
-
-        req = GetParameters.Request()
-        req.names = [self.robot_description_param]
-        fut = client.call_async(req)
-        rclpy.spin_until_future_complete(self, fut, timeout_sec=1.0)
-
-        res = fut.result()
-        if res is None or not res.values:
-            return False
-
-        val = res.values[0]
-        if val.type != ParameterType.PARAMETER_STRING:
-            return False
-
-        urdf_xml = val.string_value
-        if not urdf_xml.strip():
-            return False
-
-        self._apply_limits_from_urdf(urdf_xml)
-        self.get_logger().info(
-            f"URDF limits loaded from param service: {self.robot_state_publisher_node}.{self.robot_description_param}"
-        )
-        return True
-
     def _on_urdf_msg(self, msg: StringMsg):
-        if self._limits_loaded:
-            return
-        if not msg.data.strip():
+        if self._limits_loaded or not msg.data.strip():
             return
         try:
             self._apply_limits_from_urdf(msg.data)
@@ -473,30 +378,30 @@ class HeadGimbalMotionFilter(Node):
             self.get_logger().error(f"URDF topic parse failed: {e}")
 
     def _apply_limits_from_urdf(self, urdf_xml: str):
-        dbg = lambda s: self.get_logger().warn("[URDF DEBUG] " + s)
+        dbg = lambda s: self.get_logger().debug("[URDF] " + s)
 
         yaw_lim = parse_joint_limits_from_urdf(urdf_xml, self.yaw_joint, debug_log=dbg)
         pitch_lim = parse_joint_limits_from_urdf(urdf_xml, self.pitch_joint, debug_log=dbg)
 
+        m = self.limit_margin
         if yaw_lim is not None:
-            self.yaw_min, self.yaw_max = yaw_lim
+            self.yaw_min, self.yaw_max = yaw_lim[0] + m, yaw_lim[1] - m
         else:
             self.get_logger().warn(f"No URDF limits for {self.yaw_joint} (continuous/missing/parse).")
 
         if pitch_lim is not None:
-            self.pitch_min, self.pitch_max = pitch_lim
+            self.pitch_min, self.pitch_max = pitch_lim[0] + m, pitch_lim[1] - m
         else:
             self.get_logger().warn(f"No URDF limits for {self.pitch_joint} (continuous/missing/parse).")
 
         self.get_logger().info(
-            "URDF limits:\n"
+            f"URDF limits (margin {m:.3f} rad applied):\n"
             f"  {self.yaw_joint}:   [{self.yaw_min:.3f}, {self.yaw_max:.3f}]\n"
             f"  {self.pitch_joint}: [{self.pitch_min:.3f}, {self.pitch_max:.3f}]"
         )
 
     # -------- Callbacks --------
     def on_joint_states(self, msg: JointState):
-        # Cache indices the first time we can
         if self._iy is None or self._ip is None:
             try:
                 self._iy = msg.name.index(self.yaw_joint)
@@ -510,7 +415,7 @@ class HeadGimbalMotionFilter(Node):
             first = not self._have_js
             self._have_js = True
 
-            # If we're still waiting for the controller switch, just cache joint states.
+            # Still waiting for the controller switch: just cache joint states.
             if self._phase == "WAIT_SWITCH":
                 return
 
@@ -539,16 +444,13 @@ class HeadGimbalMotionFilter(Node):
         yaw = float(msg.data[0])
         pitch = float(msg.data[1])
 
-        # target deadband: ignore tiny changes
         if self.target_deadband > 0.0:
             if (abs(yaw - self._last_target_yaw) < self.target_deadband and
                     abs(pitch - self._last_target_pitch) < self.target_deadband):
                 return
 
-        # NOTE: URDF clamping is done in tick() on the integrated setpoint;
-        # we keep the raw target here so a transiently out-of-range value
-        # that later returns inside the limits is not silently swallowed.
-
+        # URDF clamping is done in tick() on the integrated setpoint; keep the raw
+        # target so an out-of-range value that later returns in range isn't swallowed.
         self._target_seq += 1
         self._last_target_yaw = yaw
         self._last_target_pitch = pitch
@@ -577,12 +479,49 @@ class HeadGimbalMotionFilter(Node):
         self._last_tick_time = now
         return clamp(dt, 1e-4, 0.2)
 
+    # -------- Motion shaping (shared by tick() and shutdown homing) --------
+    def _shape_and_publish(self, target_yaw, target_pitch, vel_limit, dt):
+        """One step of smoothing + vel clamp + acc clamp + URDF clamp, then publish."""
+        if self.clamp_to_urdf_limits and self._limits_loaded:
+            target_yaw = clamp(target_yaw, self.yaw_min, self.yaw_max)
+            target_pitch = clamp(target_pitch, self.pitch_min, self.pitch_max)
+
+        alpha = 1.0 if self.tau <= 1e-6 else (1.0 - math.exp(-dt / self.tau))
+        yaw_f = self.yaw + alpha * (target_yaw - self.yaw)
+        pitch_f = self.pitch + alpha * (target_pitch - self.pitch)
+
+        v_yaw_des = clamp((yaw_f - self.yaw) / dt, -vel_limit, +vel_limit)
+        v_pitch_des = clamp((pitch_f - self.pitch) / dt, -vel_limit, +vel_limit)
+
+        max_dv = self.max_acc * dt
+        self.v_yaw += clamp(v_yaw_des - self.v_yaw, -max_dv, +max_dv)
+        self.v_pitch += clamp(v_pitch_des - self.v_pitch, -max_dv, +max_dv)
+
+        self.yaw += self.v_yaw * dt
+        self.pitch += self.v_pitch * dt
+
+        # final safety clamp
+        if self.clamp_to_urdf_limits and self._limits_loaded:
+            self.yaw = clamp(self.yaw, self.yaw_min, self.yaw_max)
+            self.pitch = clamp(self.pitch, self.pitch_min, self.pitch_max)
+
+        self._publish_cmd(self.yaw, self.pitch)
+
+    def _publish_cmd(self, yaw, pitch):
+        self._cmd_msg.data[0] = float(yaw)
+        self._cmd_msg.data[1] = float(pitch)
+        self.pub_cmd.publish(self._cmd_msg)
+
     # -------- Main loop --------
     def tick(self):
         now = self.get_clock().now()
         dt = self._compute_dt(now)
 
-        # 0) Controller switch gate: do this before anything else.
+        if self._limits_loaded and self._urdf_sub is not None:
+            self.destroy_subscription(self._urdf_sub)
+            self._urdf_sub = None
+
+        # 0) Controller switch gate
         if self._phase == "WAIT_SWITCH":
             self._tick_controller_switch(now)
             return
@@ -614,8 +553,10 @@ class HeadGimbalMotionFilter(Node):
                         f"No joint_states after {self.wait_js_timeout}s. "
                         "Fallback init yaw=0 pitch=0. Entering TRACKING."
                     )
+            if self._phase == "WAIT_JS":
+                return  # never publish before knowing the real pose
 
-        elif self._phase == "HOMING":
+        if self._phase == "HOMING":
             target_yaw = self.home_positions[0]
             target_pitch = self.home_positions[1]
             vel_limit = self.home_max_vel
@@ -629,7 +570,6 @@ class HeadGimbalMotionFilter(Node):
                 self._enable_tracking()
 
         elif self._phase == "TRACKING":
-            # optional timeout behavior
             timed_out = False
             if self.target_timeout > 0.0:
                 t_since = self._secs_since(now, self._last_target_time)
@@ -646,52 +586,18 @@ class HeadGimbalMotionFilter(Node):
             if self.hold_after_homing_until_new_target and self._target_seq <= self._target_seq_at_tracking_enable:
                 target_yaw = self.home_positions[0]
                 target_pitch = self.home_positions[1]
-            else:
-                if not timed_out:
-                    target_yaw = self._last_target_yaw
-                    target_pitch = self._last_target_pitch
+            elif not timed_out:
+                target_yaw = self._last_target_yaw
+                target_pitch = self._last_target_pitch
 
-        # optional clamp to URDF limits (even for homing)
-        if self.clamp_to_urdf_limits and self._limits_loaded:
-            target_yaw = clamp(target_yaw, self.yaw_min, self.yaw_max)
-            target_pitch = clamp(target_pitch, self.pitch_min, self.pitch_max)
-
-        # motion shaping: smoothing + vel clamp + acc clamp
-        alpha = 1.0 if self.tau <= 1e-6 else (1.0 - math.exp(-dt / self.tau))
-        yaw_f = self.yaw + alpha * (target_yaw - self.yaw)
-        pitch_f = self.pitch + alpha * (target_pitch - self.pitch)
-
-        v_yaw_des = (yaw_f - self.yaw) / dt
-        v_pitch_des = (pitch_f - self.pitch) / dt
-
-        v_yaw_des = clamp(v_yaw_des, -vel_limit, +vel_limit)
-        v_pitch_des = clamp(v_pitch_des, -vel_limit, +vel_limit)
-
-        max_dv = self.max_acc * dt
-        self.v_yaw += clamp(v_yaw_des - self.v_yaw, -max_dv, +max_dv)
-        self.v_pitch += clamp(v_pitch_des - self.v_pitch, -max_dv, +max_dv)
-
-        self.yaw += self.v_yaw * dt
-        self.pitch += self.v_pitch * dt
-
-        # final safety clamp
-        if self.clamp_to_urdf_limits and self._limits_loaded:
-            self.yaw = clamp(self.yaw, self.yaw_min, self.yaw_max)
-            self.pitch = clamp(self.pitch, self.pitch_min, self.pitch_max)
-
-        # publish (pre-allocated message)
-        self._cmd_msg.data[0] = float(self.yaw)
-        self._cmd_msg.data[1] = float(self.pitch)
-        self.pub_cmd.publish(self._cmd_msg)
+        self._shape_and_publish(target_yaw, target_pitch, vel_limit, dt)
 
     # -------- Controller switching --------
     def _enter_post_switch(self, now):
         """Called once after switching controllers (or when switching is skipped)."""
-        # Reset timers so WAIT_JS timeout is relative to *after* the switch.
         self._t_start = now
         self._last_tick_time = None
 
-        # Initialize internal state from joint_states if we already have them.
         if self._have_js:
             self.yaw = float(self._js_yaw)
             self.pitch = float(self._js_pitch)
@@ -710,7 +616,6 @@ class HeadGimbalMotionFilter(Node):
                 self._phase = "WAIT_JS"
                 self.get_logger().info("Controller switch done. Waiting for joint_states (WAIT_JS).")
         else:
-            # Avoid a startup jump: only enter TRACKING if we know the real pose.
             if self._have_js:
                 self._phase = "TRACKING"
                 self._target_seq_at_tracking_enable = self._target_seq
@@ -725,13 +630,12 @@ class HeadGimbalMotionFilter(Node):
     def _tick_controller_switch(self, now):
         """Non-blocking controller switch using /controller_manager/switch_controller."""
         if self._switch_done:
-            # Shouldn't happen, but be safe.
             self._enter_post_switch(now)
             return
 
         now_s = now.nanoseconds * 1e-9
 
-        # If a request is in flight, wait for completion.
+        # Request in flight: wait for completion.
         if self._switch_future is not None:
             if self._switch_future.done():
                 try:
@@ -765,7 +669,6 @@ class HeadGimbalMotionFilter(Node):
             return
 
         if not self._switch_client.service_is_ready():
-            # Give it a small non-blocking poke.
             try:
                 self._switch_client.wait_for_service(timeout_sec=0.0)
             except Exception:
@@ -781,33 +684,68 @@ class HeadGimbalMotionFilter(Node):
                 self._enter_post_switch(now)
             return
 
+        # Readiness gate: wait until every controller involved in the switch is loaded.
+        if not self._controllers_ready:
+            if self._list_future is not None:
+                if self._list_future.done():
+                    names = set()
+                    try:
+                        res = self._list_future.result()
+                        names = {c.name for c in res.controller}
+                    except Exception as e:
+                        self.get_logger().warn(f"list_controllers call failed: {e}")
+                    self._list_future = None
+
+                    needed = set(self.activate_controllers) | set(self.deactivate_controllers)
+                    missing = needed - names
+                    if not missing:
+                        self._controllers_ready = True
+                        self.get_logger().info(
+                            f"All controllers loaded: {sorted(needed)}. Proceeding with switch."
+                        )
+                    elif self._switch_deadline is not None and now_s >= self._switch_deadline:
+                        self._controllers_ready = True
+                        self.get_logger().warn(
+                            f"Controllers still missing after {self.wait_for_switch_service_sec:.1f}s: "
+                            f"{sorted(missing)}. Attempting switch anyway (best effort)."
+                        )
+                    else:
+                        self._next_switch_attempt_time = now_s + self.switch_retry_period_sec
+                        return
+                else:
+                    return
+            if not self._controllers_ready:
+                if self._list_client.service_is_ready():
+                    try:
+                        self._list_future = self._list_client.call_async(ListControllers.Request())
+                    except Exception as e:
+                        self.get_logger().warn(f"Failed to call list_controllers: {e}")
+                        self._next_switch_attempt_time = now_s + self.switch_retry_period_sec
+                elif self._switch_deadline is not None and now_s >= self._switch_deadline:
+                    self._controllers_ready = True
+                    self.get_logger().warn(
+                        "list_controllers unavailable; attempting switch without readiness check."
+                    )
+                else:
+                    self._list_client.wait_for_service(timeout_sec=0.0)
+                return
+
         # Build and send request.
         req = SwitchController.Request()
         req.activate_controllers = list(self.activate_controllers)
         req.deactivate_controllers = list(self.deactivate_controllers)
-        # Deprecated fields kept for compatibility
-        req.start_controllers = list(self.activate_controllers)
-        req.stop_controllers = list(self.deactivate_controllers)
 
-        # strictness
-        strict = 1  # BEST_EFFORT
-        try:
-            strict = int(getattr(SwitchController.Request, "BEST_EFFORT", 1))
-            if self.switch_strictness == "strict":
-                strict = int(getattr(SwitchController.Request, "STRICT", 2))
-        except Exception:
-            strict = 2 if self.switch_strictness == "strict" else 1
+        strict = (SwitchController.Request.STRICT
+                  if self.switch_strictness == "strict"
+                  else SwitchController.Request.BEST_EFFORT)
         req.strictness = strict
-
-        # asap + timeout
         req.activate_asap = bool(self.activate_asap)
-        req.start_asap = bool(self.activate_asap)  # deprecated
         req.timeout = _duration_from_seconds(self.switch_timeout_sec)
 
         self.get_logger().info(
             "Switching controllers... "
             f"deactivate={req.deactivate_controllers} activate={req.activate_controllers} "
-            f"strictness={'STRICT' if strict == 2 else 'BEST_EFFORT'} "
+            f"strictness={'STRICT' if strict == SwitchController.Request.STRICT else 'BEST_EFFORT'} "
             f"activate_asap={req.activate_asap} timeout={self.switch_timeout_sec:.1f}s"
         )
         try:
@@ -816,7 +754,41 @@ class HeadGimbalMotionFilter(Node):
             self.get_logger().warn(f"Failed to call SwitchController: {e}")
             self._next_switch_attempt_time = now_s + self.switch_retry_period_sec
 
-    # -------- Shutdown controller restore --------
+    # -------- Shutdown sequence --------
+    def _home_blocking(self):
+        """
+        Drive the head to home_positions with the same shaping as tick(), synchronously.
+        Spins this node so /joint_states keeps updating for _homing_done().
+        Bounded by home_timeout (keep it under ros2 launch's SIGTERM grace, 5 s).
+        """
+        if self._phase not in ("HOMING", "TRACKING"):
+            return  # never got a real pose: don't move the head blindly
+
+        self.get_logger().info(
+            f"Homing head before exit: yaw={self.home_positions[0]:.3f} pitch={self.home_positions[1]:.3f}"
+        )
+        t0 = time.monotonic()
+        last = t0
+        try:
+            while True:
+                now = time.monotonic()
+                dt = clamp(now - last, 1e-4, 0.2)
+                last = now
+
+                self._shape_and_publish(self.home_positions[0], self.home_positions[1], self.home_max_vel, dt)
+
+                if self._homing_done():
+                    self.get_logger().info("Homing complete.")
+                    return
+                if now - t0 >= self.home_timeout:
+                    self.get_logger().warn("Homing timeout on shutdown. Holding current pose.")
+                    return
+
+                # processes joint_states callbacks and paces the loop (timer is cancelled)
+                rclpy.spin_once(self, timeout_sec=self.dt_nominal)
+        except KeyboardInterrupt:
+            self.get_logger().warn("Homing aborted by second Ctrl+C.")
+
     def _reverse_switch(self):
         """Restore controllers to pre-startup state (reverse of startup switch)."""
         if not self.auto_switch_controllers or not self._switch_done:
@@ -824,110 +796,67 @@ class HeadGimbalMotionFilter(Node):
         if SwitchController is None or self._switch_client is None:
             return
         if not self._switch_client.service_is_ready():
-            print("[head_gimbal_motion_filter] SwitchController not ready, skipping restore.")
+            self.get_logger().warn("SwitchController not ready, skipping controller restore.")
             return
 
         req = SwitchController.Request()
         req.activate_controllers = list(self.deactivate_controllers)   # reversed
         req.deactivate_controllers = list(self.activate_controllers)    # reversed
-        req.start_controllers = req.activate_controllers
-        req.stop_controllers = req.deactivate_controllers
-        req.strictness = 1   # BEST_EFFORT
+        req.strictness = SwitchController.Request.BEST_EFFORT
         req.activate_asap = True
-        req.start_asap = True
         req.timeout = _duration_from_seconds(3.0)
 
-        print(
-            f"[head_gimbal_motion_filter] Restoring controllers: "
-            f"deactivate={req.deactivate_controllers} activate={req.activate_controllers}"
+        self.get_logger().info(
+            f"Restoring controllers: deactivate={req.deactivate_controllers} activate={req.activate_controllers}"
         )
         try:
             future = self._switch_client.call_async(req)
             rclpy.spin_until_future_complete(self, future, timeout_sec=3.0)
-            ok = future.result() and bool(getattr(future.result(), "ok", False))
-            if ok:
-                print("[head_gimbal_motion_filter] Controllers restored.")
+            res = future.result()
+            if res is not None and bool(getattr(res, "ok", False)):
+                self.get_logger().info("Controllers restored.")
             else:
-                print("[head_gimbal_motion_filter] Controller restore returned ok=False.")
+                self.get_logger().warn("Controller restore returned ok=False (or timed out).")
         except Exception as e:
-            print(f"[head_gimbal_motion_filter] Reverse switch failed: {e}")
+            self.get_logger().warn(f"Reverse switch failed: {e}")
 
-    # -------- Graceful stop --------
-    def stop_cleanly(self):
-        try:
-            if hasattr(self, "timer") and self.timer is not None:
-                self.timer.cancel()
-        except Exception:
-            pass
+    def shutdown_sequence(self):
+        """Called once from main() after spin() returns. Order matters."""
+        self.timer.cancel()
+
+        if self.home_on_shutdown:
+            self._home_blocking()
 
         if self.publish_hold_on_shutdown:
-            try:
-                self._cmd_msg.data[0] = float(self.yaw)
-                self._cmd_msg.data[1] = float(self.pitch)
-                self.pub_cmd.publish(self._cmd_msg)
-            except Exception:
-                pass
+            # Freeze wherever we are (home, or partway there on timeout).
+            self._publish_cmd(self.yaw, self.pitch)
+            time.sleep(0.05)  # let the last command leave before the controller switch
+
+        self._reverse_switch()
+
+
+def _raise_keyboard_interrupt(signum, frame):
+    raise KeyboardInterrupt
 
 
 def main():
-    rclpy.init()
+    # Python owns the signals: Ctrl+C (SIGINT) and SIGTERM both unwind through `finally`,
+    # so the shutdown sequence always runs with a live rclpy context.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+
     node = HeadGimbalMotionFilter()
-    executor = SingleThreadedExecutor()
-    executor.add_node(node)
-
-    stop = {"flag": False}
-
-    def _request_stop(signum=None, frame=None):
-        if stop["flag"]:
-            return
-        stop["flag"] = True
-        try:
-            node.get_logger().info("Shutdown requested (Ctrl+C).")
-        except Exception:
-            pass
-        try:
-            node.stop_cleanly()
-        except Exception:
-            pass
-        try:
-            executor.wake()
-        except Exception:
-            pass
-
-    signal.signal(signal.SIGINT, _request_stop)
-    signal.signal(signal.SIGTERM, _request_stop)
-
     try:
-        while rclpy.ok() and not stop["flag"]:
-            executor.spin_once(timeout_sec=0.2)
+        rclpy.spin(node)
     except KeyboardInterrupt:
-        _request_stop()
+        node.get_logger().info("Shutdown requested.")
     finally:
         try:
-            node.stop_cleanly()
-        except Exception:
-            pass
-        try:
-            executor.remove_node(node)
-        except Exception:
-            pass
-        try:
-            node._reverse_switch()
-        except Exception:
-            pass
-        try:
-            node.destroy_node()
-        except Exception:
-            pass
-        try:
-            executor.shutdown()
-        except Exception:
-            pass
-        try:
-            if rclpy.ok():
-                rclpy.shutdown()
-        except Exception:
-            pass
+            node.shutdown_sequence()
+        except Exception as e:
+            node.get_logger().error(f"Shutdown sequence failed: {e}")
+        node.destroy_node()
+        rclpy.shutdown()
 
 
 if __name__ == "__main__":

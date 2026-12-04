@@ -9,7 +9,7 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/config', ['config/initial_position.yaml']),
+        ('share/' + package_name + '/config', ['config/poses.yaml']),
     ],
     install_requires=['setuptools', 'pyyaml'],
     zip_safe=True,
@@ -17,7 +17,6 @@ setup(
     maintainer_email='andrea@todo.todo',
     description='Small tools for Rakuda',
     license='Apache-2.0',
-    tests_require=['pytest'],
     entry_points={
         'console_scripts': [
             'head_motion_filter = rakuda_tools.head_motion_filter:main',

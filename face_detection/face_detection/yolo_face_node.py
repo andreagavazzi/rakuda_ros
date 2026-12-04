@@ -1,57 +1,93 @@
 #!/usr/bin/env python3
 import os
 import time
-from typing import Optional
 
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import ExternalShutdownException
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 
 from ament_index_python.packages import get_package_share_directory
 
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, CameraInfo
 from std_msgs.msg import Header
 
 from vision_msgs.msg import (
     Detection2DArray,
     Detection2D,
     ObjectHypothesisWithPose,
-    BoundingBox2D,
 )
 
 import cv2
 from cv_bridge import CvBridge
+import numpy as np
 import torch
 from ultralytics import YOLO
+
+import tf2_ros
+from geometry_msgs.msg import TransformStamped
+
+
+def _stamp_to_sec(stamp) -> float:
+    return float(stamp.sec) + float(stamp.nanosec) * 1e-9
 
 
 class YoloFaceNode(Node):
     def __init__(self):
-        super().__init__('yolo_face_node')
+        super().__init__("yolo_face_node")
 
         # -------- Parameters --------
-        share_dir = get_package_share_directory('face_detection')
-        default_model = os.path.join(share_dir, 'models', 'yolov8n-face.pt')
+        share_dir = get_package_share_directory("face_detection")
+        default_model = os.path.join(share_dir, "models", "yolov8n-face.pt")
 
-        self.declare_parameter('input_topic', '/camera/color/image_raw')
-        self.declare_parameter('output_topic', '/face_detection/image_annotated')
-        self.declare_parameter('roi_topic', '/face_detection/rois')
-        self.declare_parameter('model_path', default_model)
-        self.declare_parameter('conf', 0.35)
-        self.declare_parameter('imgsz', 640)
-        self.declare_parameter('visualize', True)
-        self.declare_parameter('max_det', 10)
-        self.declare_parameter('process_every_n', 1)  # 1=ogni frame, 2=1 sì/1 no...
+        self.declare_parameter("input_topic", "/camera/color/image_raw")
+        self.declare_parameter("output_topic", "/face_detection/image_annotated")
+        self.declare_parameter("roi_topic", "/face_detection/rois")
+        self.declare_parameter("model_path", default_model)
+        self.declare_parameter("conf", 0.35)
+        self.declare_parameter("imgsz", 640)
+        self.declare_parameter("visualize", True)
+        self.declare_parameter("max_det", 10)
+        self.declare_parameter("process_every_n", 1)  # 1=ogni frame, 2=1 sì/1 no...
 
-        input_topic = self.get_parameter('input_topic').get_parameter_value().string_value
-        output_topic = self.get_parameter('output_topic').get_parameter_value().string_value
-        roi_topic = self.get_parameter('roi_topic').get_parameter_value().string_value
-        self.model_path = self.get_parameter('model_path').get_parameter_value().string_value
-        self.conf = float(self.get_parameter('conf').get_parameter_value().double_value)
-        self.imgsz = int(self.get_parameter('imgsz').get_parameter_value().integer_value)
-        self.visualize = self.get_parameter('visualize').get_parameter_value().bool_value
-        self.max_det = int(self.get_parameter('max_det').get_parameter_value().integer_value)
-        self.process_every_n = int(self.get_parameter('process_every_n').get_parameter_value().integer_value)
+        # --- TF publishing (for look_at_link_target) ---
+        self.declare_parameter("publish_tf", True)
+        self.declare_parameter("face_frame_id", "face_target")  # child frame name (best face)
+        self.declare_parameter("parent_frame", "")  # default: use msg.header.frame_id
+        self.declare_parameter("publish_best_only", True)  # True => only one TF (face_frame_id)
+        self.declare_parameter("face_frame_prefix", "face_")  # used if publish_best_only=False
+        self.declare_parameter("depth_topic", "/camera/depth/image_raw")
+        self.declare_parameter("camera_info_topic", "/camera/color/camera_info")
+        self.declare_parameter("use_depth", True)
+        self.declare_parameter("depth_sync_tolerance_s", 0.05)
+        self.declare_parameter("depth_window", 5)  # odd number, e.g. 3/5/7
+        self.declare_parameter("min_depth_m", 0.2)
+        self.declare_parameter("max_depth_m", 3.0)
+        self.declare_parameter("assumed_depth_m", 1.2)  # fallback if depth not available
+
+        input_topic = self.get_parameter("input_topic").value
+        output_topic = self.get_parameter("output_topic").value
+        roi_topic = self.get_parameter("roi_topic").value
+        self.model_path = self.get_parameter("model_path").value
+        self.conf = float(self.get_parameter("conf").value)
+        self.imgsz = int(self.get_parameter("imgsz").value)
+        self.visualize = bool(self.get_parameter("visualize").value)
+        self.max_det = int(self.get_parameter("max_det").value)
+        self.process_every_n = int(self.get_parameter("process_every_n").value)
+
+        self.publish_tf = bool(self.get_parameter("publish_tf").value)
+        self.face_frame_id = self.get_parameter("face_frame_id").value
+        self.parent_frame = self.get_parameter("parent_frame").value
+        self.publish_best_only = bool(self.get_parameter("publish_best_only").value)
+        self.face_frame_prefix = self.get_parameter("face_frame_prefix").value
+        self.depth_topic = self.get_parameter("depth_topic").value
+        self.camera_info_topic = self.get_parameter("camera_info_topic").value
+        self.use_depth = bool(self.get_parameter("use_depth").value)
+        self.depth_sync_tolerance_s = float(self.get_parameter("depth_sync_tolerance_s").value)
+        self.depth_window = int(self.get_parameter("depth_window").value)
+        self.min_depth_m = float(self.get_parameter("min_depth_m").value)
+        self.max_depth_m = float(self.get_parameter("max_depth_m").value)
+        self.assumed_depth_m = float(self.get_parameter("assumed_depth_m").value)
 
         # -------- Load model once --------
         if not os.path.isfile(self.model_path):
@@ -59,29 +95,28 @@ class YoloFaceNode(Node):
             raise FileNotFoundError(self.model_path)
 
         try:
-            self.model = YOLO(self.model_path)
+            self.model = YOLO(self.model_path, task="detect")
         except Exception as e:
             self.get_logger().error(f"Failed to load YOLO model: {e}")
             raise
 
-        # Prefer CUDA + FP16 su Jetson se possibile
+        # Prefer CUDA + FP16 su Jetson se possibile (solo per modelli .pt:
+        # gli export TensorRT/.engine sono gia' su GPU e in FP16)
         self.use_cuda = torch.cuda.is_available()
-        if self.use_cuda:
-            self.model.to('cuda')
+        self.is_pt_model = self.model_path.endswith(".pt")
+        if self.use_cuda and self.is_pt_model:
+            self.model.to("cuda")
             try:
-                # alcuni modelli supportano half dalla property .model
-                if hasattr(self.model, 'model'):
+                if hasattr(self.model, "model"):
                     self.model.model.half()
             except Exception:
                 pass
-        else:
+        elif not self.use_cuda:
             self.get_logger().warn("CUDA non disponibile: esecuzione su CPU.")
 
-        # Warmup (best effort)
+        # Warmup (best effort) - immagine numpy: compatibile con .pt ed .engine
         try:
-            dummy = torch.zeros((1, 3, self.imgsz, self.imgsz))
-            if self.use_cuda:
-                dummy = dummy.cuda().half()
+            dummy = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
             _ = self.model.predict(dummy, imgsz=self.imgsz, conf=self.conf, verbose=False)
         except Exception:
             pass
@@ -90,16 +125,32 @@ class YoloFaceNode(Node):
         qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_LAST,
-            depth=10
+            depth=10,
         )
 
         self.bridge = CvBridge()
-        self.sub = self.create_subscription(Image, input_topic, self.image_cb, qos)
+        self.sub_rgb = self.create_subscription(Image, input_topic, self.image_cb, qos)
 
         # Publisher immagine annotata
         self.pub_img = self.create_publisher(Image, output_topic, 10)
         # Publisher detections/ROI
         self.pub_rois = self.create_publisher(Detection2DArray, roi_topic, 10)
+
+        # --- Depth + CameraInfo cache (for 3D TF) ---
+        self._cam_info = None
+        self._last_depth = None
+        self._last_depth_stamp_s = None
+        self._last_depth_frame_id = None
+        self._depth_encoding = None
+
+        if self.publish_tf:
+            self.tf_broadcaster = tf2_ros.TransformBroadcaster(self)
+
+            # We need intrinsics; subscribe always when TF publish is enabled
+            self.sub_info = self.create_subscription(CameraInfo, self.camera_info_topic, self._camera_info_cb, 10)
+
+            if self.use_depth:
+                self.sub_depth = self.create_subscription(Image, self.depth_topic, self._depth_cb, qos)
 
         self.get_logger().info(
             "YOLO Face node avviato.\n"
@@ -112,12 +163,113 @@ class YoloFaceNode(Node):
             f"- visualize:     {self.visualize}\n"
             f"- max_det:       {self.max_det}\n"
             f"- process_every: {self.process_every_n}\n"
-            f"- cuda:          {self.use_cuda}"
+            f"- cuda:          {self.use_cuda}\n"
+            f"- publish_tf:    {self.publish_tf} (use_depth={self.use_depth})"
         )
 
         self._frame_count = 0
-        self.last_log = time.time()
 
+    # ----------------- Depth/Info callbacks -----------------
+    def _camera_info_cb(self, msg: CameraInfo):
+        self._cam_info = msg
+
+    def _depth_cb(self, msg: Image):
+        try:
+            depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
+        except Exception as e:
+            self.get_logger().warn(f"cv_bridge depth error: {e}")
+            return
+
+        self._last_depth = depth
+        self._last_depth_stamp_s = _stamp_to_sec(msg.header.stamp)
+        self._last_depth_frame_id = msg.header.frame_id
+        self._depth_encoding = msg.encoding
+
+    def _get_depth_m(self, u: int, v: int, stamp_s: float):
+        # If no depth available (or too old), return None
+        if self._last_depth is None or self._last_depth_stamp_s is None:
+            return None
+
+        if abs(stamp_s - self._last_depth_stamp_s) > self.depth_sync_tolerance_s:
+            return None
+
+        depth = self._last_depth
+        h, w = depth.shape[:2]
+        if u < 0 or v < 0 or u >= w or v >= h:
+            return None
+
+        # Windowed median to reduce holes/noise
+        win = max(1, int(self.depth_window))
+        if win % 2 == 0:
+            win += 1
+        r = win // 2
+
+        u0 = max(0, u - r)
+        u1 = min(w, u + r + 1)
+        v0 = max(0, v - r)
+        v1 = min(h, v + r + 1)
+
+        patch = depth[v0:v1, u0:u1].astype(np.float32).reshape(-1)
+
+        # Convert to meters depending on dtype
+        # - uint16: millimeters (common for depth cameras)
+        # - float32/float64: meters
+        if depth.dtype == np.uint16:
+            patch_m = patch * 0.001
+        else:
+            patch_m = patch
+
+        # Filter invalids
+        patch_m = patch_m[np.isfinite(patch_m)]
+        patch_m = patch_m[(patch_m > self.min_depth_m) & (patch_m < self.max_depth_m)]
+        if patch_m.size == 0:
+            return None
+
+        return float(np.median(patch_m))
+
+    def _pixel_to_3d(self, u: int, v: int, stamp_s: float):
+        """
+        Returns (x, y, z, used_depth) in CAMERA frame (typically the optical frame).
+        """
+        if self._cam_info is None:
+            return None
+
+        K = self._cam_info.k  # row-major 3x3
+        fx, fy, cx, cy = float(K[0]), float(K[4]), float(K[2]), float(K[5])
+        if fx <= 1e-6 or fy <= 1e-6:
+            return None
+
+        depth_m = None
+        used_depth = False
+        if self.use_depth:
+            depth_m = self._get_depth_m(u, v, stamp_s)
+            used_depth = depth_m is not None
+
+        if depth_m is None:
+            depth_m = float(self.assumed_depth_m)
+            used_depth = False
+
+        z = depth_m
+        x = (float(u) - cx) * z / fx
+        y = (float(v) - cy) * z / fy
+        return x, y, z, used_depth
+
+    def _broadcast_face_tf(self, parent_frame: str, child_frame: str, stamp, x: float, y: float, z: float):
+        t = TransformStamped()
+        t.header.stamp = stamp
+        t.header.frame_id = parent_frame
+        t.child_frame_id = child_frame
+        t.transform.translation.x = float(x)
+        t.transform.translation.y = float(y)
+        t.transform.translation.z = float(z)
+        # Identity rotation (we only care about position for look-at)
+        t.transform.rotation.x = 0.0
+        t.transform.rotation.y = 0.0
+        t.transform.rotation.z = 0.0
+        t.transform.rotation.w = 1.0
+        self.tf_broadcaster.sendTransform(t)
+
+    # ----------------- Main RGB callback -----------------
     def image_cb(self, msg: Image):
         # Throttle: elabora 1 frame ogni N
         self._frame_count += 1
@@ -126,7 +278,7 @@ class YoloFaceNode(Node):
 
         # Converti a OpenCV (BGR)
         try:
-            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
         except Exception as e:
             self.get_logger().warn(f"cv_bridge error: {e}")
             return
@@ -139,21 +291,22 @@ class YoloFaceNode(Node):
                 conf=self.conf,
                 max_det=self.max_det,
                 verbose=False,
-                device=0 if self.use_cuda else 'cpu'
+                device=0 if self.use_cuda else "cpu",
             )
         except Exception as e:
             self.get_logger().error(f"Inference error: {e}")
             return
 
-        # Parsing risultati
-        faces = 0
         annotated = frame if not self.visualize else frame.copy()
 
-        # Prepara messaggio ROI (Detection2DArray)
+        # Detection2DArray
         det_array = Detection2DArray()
         det_array.header = Header()
         det_array.header.stamp = msg.header.stamp
         det_array.header.frame_id = msg.header.frame_id
+
+        # Collect candidates for TF
+        candidates = []  # (score, area, cx, cy)
 
         if results and len(results) > 0:
             res = results[0]
@@ -166,61 +319,67 @@ class YoloFaceNode(Node):
                     h = max(0.0, y2 - y1)
                     cx = x1 + w / 2.0
                     cy = y1 + h / 2.0
+                    area = w * h
                     score = float(confs[i].item()) if confs is not None else 0.0
-                    faces += 1
 
-                    # Disegno opzionale
+                    candidates.append((score, area, cx, cy))
+
+                    # Draw
                     if self.visualize:
-                        cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 1)
-                        cv2.putText(annotated, f"face {score:.2f}",
-                                    (int(x1), max(0, int(y1) - 5)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
+                        cv2.rectangle(
+                            annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 1
+                        )
+                        cv2.putText(
+                            annotated,
+                            f"face {score:.2f}",
+                            (int(x1), max(0, int(y1) - 5)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5,
+                            (0, 255, 0),
+                            1,
+                            cv2.LINE_AA,
+                        )
 
                     # Detection2D
                     det = Detection2D()
                     det.header = det_array.header
 
                     hyp = ObjectHypothesisWithPose()
-                    hyp.hypothesis.class_id = 'face'
+                    hyp.hypothesis.class_id = "face"
                     hyp.hypothesis.score = score
                     det.results.append(hyp)
 
-                    # Supporta sia Pose2D (x,y,theta) sia Pose (position/orientation)
+                    # bbox center in pixel space
                     center = det.bbox.center
-                    if hasattr(center, 'x'):  # Pose2D
+                    if hasattr(center, "x"):  # Pose2D
                         center.x = cx
                         center.y = cy
-                        if hasattr(center, 'theta'):
+                        if hasattr(center, "theta"):
                             center.theta = 0.0
-                    elif hasattr(center, 'position'):  # Pose
+                    elif hasattr(center, "position"):  # Pose
                         center.position.x = cx
                         center.position.y = cy
-                        # opzionale: z=0 e orientazione identità
-                        if hasattr(center, 'position') and hasattr(center.position, 'z'):
+                        if hasattr(center.position, "z"):
                             center.position.z = 0.0
-                        if hasattr(center, 'orientation'):
-                            # identità (nessuna rotazione)
-                            if hasattr(center.orientation, 'x'): center.orientation.x = 0.0
-                            if hasattr(center.orientation, 'y'): center.orientation.y = 0.0
-                            if hasattr(center.orientation, 'z'): center.orientation.z = 0.0
-                            if hasattr(center.orientation, 'w'): center.orientation.w = 1.0
+                        if hasattr(center, "orientation"):
+                            if hasattr(center.orientation, "x"):
+                                center.orientation.x = 0.0
+                            if hasattr(center.orientation, "y"):
+                                center.orientation.y = 0.0
+                            if hasattr(center.orientation, "z"):
+                                center.orientation.z = 0.0
+                            if hasattr(center.orientation, "w"):
+                                center.orientation.w = 1.0
 
                     det.bbox.size_x = w
                     det.bbox.size_y = h
 
-
                     det_array.detections.append(det)
 
-        # Log (rate-limited)
-        # now = time.time()
-        # if now - self.last_log > 1.5:
-        #    self.get_logger().info(f"Detections: {faces}")
-        #    self.last_log = now
-
-        # Pubblica immagine annotata
+        # Publish annotated image
         try:
             if self.visualize:
-                img_msg = self.bridge.cv2_to_imgmsg(annotated, encoding='bgr8')
+                img_msg = self.bridge.cv2_to_imgmsg(annotated, encoding="bgr8")
                 img_msg.header = Header()
                 img_msg.header.stamp = msg.header.stamp
                 img_msg.header.frame_id = msg.header.frame_id
@@ -228,11 +387,43 @@ class YoloFaceNode(Node):
         except Exception as e:
             self.get_logger().warn(f"Publish image error: {e}")
 
-        # Pubblica ROI array (anche se vuoto)
+        # Publish ROI array (even empty)
         try:
             self.pub_rois.publish(det_array)
         except Exception as e:
             self.get_logger().warn(f"Publish ROI error: {e}")
+
+        # Publish TF(s)
+        if self.publish_tf and candidates:
+            if self.parent_frame.strip():
+                parent = self.parent_frame.strip()
+            elif self._cam_info is not None and getattr(self._cam_info.header, 'frame_id', ''):
+                parent = self._cam_info.header.frame_id
+            else:
+                parent = msg.header.frame_id
+            stamp_s = _stamp_to_sec(msg.header.stamp)
+
+            # Sort by score, then area (bigger face wins on tie)
+            candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+
+            if self.publish_best_only:
+                score, area, cx, cy = candidates[0]
+                u, v = int(round(cx)), int(round(cy))
+
+                p = self._pixel_to_3d(u, v, stamp_s)
+                if p is not None:
+                    x, y, z, used_depth = p
+                    self._broadcast_face_tf(parent, self.face_frame_id, msg.header.stamp, x, y, z)
+            else:
+                # publish all faces: face_0, face_1, ...
+                for idx, (score, area, cx, cy) in enumerate(candidates):
+                    u, v = int(round(cx)), int(round(cy))
+                    p = self._pixel_to_3d(u, v, stamp_s)
+                    if p is None:
+                        continue
+                    x, y, z, used_depth = p
+                    child = f"{self.face_frame_prefix}{idx}"
+                    self._broadcast_face_tf(parent, child, msg.header.stamp, x, y, z)
 
 
 def main():
@@ -241,14 +432,13 @@ def main():
     try:
         node = YoloFaceNode()
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         if node is not None:
             node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
-

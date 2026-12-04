@@ -1,18 +1,33 @@
 #!/usr/bin/env python3
+"""
+look_at_link_target
+
+Publishes [yaw, pitch] targets for the 2-DOF head so that the pivot link
+"looks at" the origin of an arbitrary TF frame (target_link).
+
+Output:
+  /head_target (std_msgs/Float64MultiArray) [yaw, pitch] rad
+  consumed by head_motion_filter.
+
+target_link, offset_x/y/z can be changed at runtime with `ros2 param set`.
+On shutdown (Ctrl+C / SIGTERM) a home pose is published before exiting.
+"""
 import math
 import signal
-import re
+import time
 import xml.etree.ElementTree as ET
 
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+from rclpy.signals import SignalHandlerOptions
+from rclpy.time import Time
+from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 
 from std_msgs.msg import Float64MultiArray
 from std_msgs.msg import String as StringMsg
-
-from rcl_interfaces.srv import GetParameters
-from rcl_interfaces.msg import ParameterType
 
 import tf2_ros
 
@@ -36,60 +51,19 @@ def _strip_xml_namespace(tag: str) -> str:
     return tag.split("}", 1)[1] if "}" in tag else tag
 
 
-def _parse_float_expr(s: str) -> float:
-    """
-    Parse numeric values from URDF/xacro.
-    Supports:
-      - "0.660"
-      - "${0.660}"
-      - "${radians(30)}"
-      - "${pi/6}"
-    """
-    s = s.strip()
-
-    # Fast path: plain float
-    try:
-        return float(s)
-    except Exception:
-        pass
-
-    # Strip ${...}
-    if s.startswith("${") and s.endswith("}"):
-        s = s[2:-1].strip()
-
-    import math as _math
-    allowed = {
-        "pi": _math.pi,
-        "radians": _math.radians,
-        "deg2rad": lambda d: d * _math.pi / 180.0,
-        "abs": abs,
-        "min": min,
-        "max": max,
-    }
-
-    # Safety filter: allow only basic arithmetic and identifiers
-    if not re.match(r"^[0-9\.\+\-\*\/\(\)\s,a-zA-Z_]+$", s):
-        raise ValueError(f"Unsupported numeric expression: {s}")
-
-    return float(eval(s, {"__builtins__": {}}, allowed))
-
-
 def _top_level_urdf_joints(root: ET.Element):
     """
     Return ONLY the URDF kinematic joints: direct children of <robot>.
     This avoids ros2_control joints inside <ros2_control> which don't have <limit>.
     """
-    joints = []
-    for child in list(root):
-        if _strip_xml_namespace(child.tag) == "joint":
-            joints.append(child)
-    return joints
+    return [c for c in list(root) if _strip_xml_namespace(c.tag) == "joint"]
 
 
 def parse_joint_limits_from_urdf(urdf_xml: str, joint_name: str, *, debug_log=None):
     """
-    Returns (lower, upper) if found in URDF kinematic joint.
-    Looks ONLY at top-level URDF joints (children of <robot>), not ros2_control joints.
+    Returns (lower, upper) if found in a top-level URDF joint, else None.
+    The URDF served by robot_state_publisher is already xacro-expanded,
+    so <limit> values are plain floats.
     """
     root = ET.fromstring(urdf_xml)
     joints = _top_level_urdf_joints(root)
@@ -98,49 +72,36 @@ def parse_joint_limits_from_urdf(urdf_xml: str, joint_name: str, *, debug_log=No
     if not matches:
         if debug_log:
             names = [j.attrib.get("name", "") for j in joints if j.attrib.get("name", "")]
-            similar = [n for n in names if joint_name in n or n in joint_name or "neck" in n]
+            similar = [n for n in names if joint_name in n or n in joint_name]
             debug_log(f"URDF joint '{joint_name}' not found among top-level joints. Similar: {similar[:30]}")
         return None
 
-    # If duplicates exist, pick first with usable limit
     for idx, j in enumerate(matches):
-        jtype = j.attrib.get("type", "")
-        if jtype == "continuous":
+        if j.attrib.get("type", "") == "continuous":
             continue
 
-        limit_el = None
-        for c in list(j):
-            if _strip_xml_namespace(c.tag) == "limit":
-                limit_el = c
-                break
-
+        limit_el = next((c for c in list(j) if _strip_xml_namespace(c.tag) == "limit"), None)
         if limit_el is None:
             continue
 
-        lower_s = limit_el.attrib.get("lower", None)
-        upper_s = limit_el.attrib.get("upper", None)
+        lower_s = limit_el.attrib.get("lower")
+        upper_s = limit_el.attrib.get("upper")
         if lower_s is None or upper_s is None:
             continue
 
         try:
-            lower = _parse_float_expr(lower_s)
-            upper = _parse_float_expr(upper_s)
-            if debug_log and len(matches) > 1:
-                debug_log(f"Using URDF joint occurrence #{idx+1}/{len(matches)} with <limit>.")
-            return lower, upper
-        except Exception as e:
+            lower, upper = float(lower_s), float(upper_s)
+        except ValueError as e:
             if debug_log:
-                debug_log(
-                    f"URDF joint '{joint_name}' limit parse failed: lower='{lower_s}' upper='{upper_s}' err={e}"
-                )
+                debug_log(f"URDF joint '{joint_name}' limit parse failed: lower='{lower_s}' upper='{upper_s}' err={e}")
             continue
+
+        if debug_log and len(matches) > 1:
+            debug_log(f"Using URDF joint occurrence #{idx+1}/{len(matches)} with <limit>.")
+        return lower, upper
 
     if debug_log:
         debug_log(f"URDF joint '{joint_name}' found {len(matches)} time(s) but none had a usable <limit>.")
-        for idx, j in enumerate(matches[:5]):
-            child_tags = [_strip_xml_namespace(c.tag) for c in list(j)]
-            debug_log(f"  occurrence #{idx+1}: type='{j.attrib.get('type','')}', children={child_tags}")
-
     return None
 
 
@@ -148,9 +109,8 @@ class LookAtLinkTarget(Node):
     """
     TF tracking node that publishes yaw/pitch targets for a 2DOF head gimbal.
 
-    Output:
-      - Pub: /head_target (std_msgs/Float64MultiArray) [yaw, pitch] rad
-        (consumed by head_gimbal_motion_filter / head_gimbal_stream)
+    Geometric assumption: yaw axis passes through the origin of pivot_link and is
+    parallel to reference_frame Z; pitch axis is horizontal in reference_frame.
     """
 
     def __init__(self):
@@ -161,13 +121,13 @@ class LookAtLinkTarget(Node):
         self.target_link = self.declare_parameter("target_link", "r_gripper_a").value
         self.pivot_link = self.declare_parameter("pivot_link", "neck_pitch_link").value
 
-        self.hz = float(self.declare_parameter("hz", 20.0).value)
-        self.deadband_m = float(self.declare_parameter("deadband_m", 0.005).value)
+        self.hz = self._declare_float("hz", 20.0)
+        self.deadband_m = self._declare_float("deadband_m", 0.005)
 
         # Offset expressed in TARGET LINK frame (meters), then rotated into reference_frame
-        self.offset_x = float(self.declare_parameter("offset_x", 0.0).value)
-        self.offset_y = float(self.declare_parameter("offset_y", 0.012).value)
-        self.offset_z = float(self.declare_parameter("offset_z", 0.0).value)
+        self.offset_x = self._declare_float("offset_x", 0.0)
+        self.offset_y = self._declare_float("offset_y", 0.012)
+        self.offset_z = self._declare_float("offset_z", 0.0)
 
         # Output topic
         self.target_topic = self.declare_parameter("target_topic", "/head_target").value
@@ -181,12 +141,21 @@ class LookAtLinkTarget(Node):
         self.yaw_dir = int(self.declare_parameter("yaw_dir", +1).value)
         self.pitch_dir = int(self.declare_parameter("pitch_dir", +1).value)
 
-        # URDF sources
-        self.robot_state_publisher_node = self.declare_parameter(
-            "robot_state_publisher_node", "robot_state_publisher"
-        ).value
-        self.robot_description_param = self.declare_parameter("robot_description_param", "robot_description").value
+        # URDF source
         self.robot_description_topic = self.declare_parameter("robot_description_topic", "/robot_description").value
+
+        # Home pose published on shutdown (joint space, same convention as /head_target)
+        self.home_on_shutdown = bool(self.declare_parameter("home_on_shutdown", True).value)
+        self.home_yaw = self._declare_float("home_yaw", 0.0)
+        self.home_pitch = self._declare_float("home_pitch", 0.0)
+        self.home_settle_s = self._declare_float("home_settle_s", 0.3)
+
+        # Keep the head away from URDF (= mechanical) limits when a target is out of reach
+        self.limit_margin = self._declare_float("limit_margin", 0.05)
+
+        # Re-publish the last target periodically even inside the deadband, so that
+        # head_motion_filter's hold-after-homing / target_timeout logic never starves.
+        self.keepalive_s = self._declare_float("keepalive_s", 0.5)
 
         # Limits fallback
         self.yaw_min, self.yaw_max = -math.pi, math.pi
@@ -194,24 +163,22 @@ class LookAtLinkTarget(Node):
         self._limits_loaded = False
 
         # ---- TF
-        self.tf_buffer = tf2_ros.Buffer(cache_time=rclpy.duration.Duration(seconds=5.0))
+        self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=5.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
-        # ---- Load URDF limits (param service -> fallback topic)
-        if self._try_load_urdf_from_param_service():
-            self._limits_loaded = True
-        else:
-            qos = QoSProfile(
-                depth=1,
-                reliability=ReliabilityPolicy.RELIABLE,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL,
-            )
-            self._urdf_sub = self.create_subscription(
-                StringMsg, self.robot_description_topic, self._on_urdf_msg, qos
-            )
-            self.get_logger().info(
-                f"URDF not read from param service. Waiting on topic: {self.robot_description_topic} ..."
-            )
+        # ---- URDF limits from /robot_description (TRANSIENT_LOCAL: works even if
+        # robot_state_publisher started before us). Subscription is dropped once loaded.
+        qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self._urdf_sub = self.create_subscription(
+            StringMsg, self.robot_description_topic, self._on_urdf_msg, qos
+        )
+
+        # ---- Runtime parameter updates (target_link, offset_*)
+        self.add_on_set_parameters_callback(self._on_set_parameters)
 
         self.get_logger().info(
             f"Tracking '{self.target_link}' from pivot '{self.pivot_link}' in '{self.reference_frame}' "
@@ -219,45 +186,37 @@ class LookAtLinkTarget(Node):
         )
 
         self.prev_xyz = None
+        self._last_cmd = None
+        self._last_pub_t = 0.0
         self.timer = self.create_timer(1.0 / max(1.0, self.hz), self.on_timer)
 
-    def _try_load_urdf_from_param_service(self) -> bool:
-        """
-        Read robot_description from a remote node using the standard GetParameters service.
-        """
-        service_name = f"/{self.robot_state_publisher_node}/get_parameters"
-        client = self.create_client(GetParameters, service_name)
+    # ------------------------------------------------------------------ params
 
-        if not client.wait_for_service(timeout_sec=0.8):
-            return False
+    def _declare_float(self, name: str, default: float) -> float:
+        # dynamic_typing so that `-p hz:=20` (int) is accepted as well as `hz:=20.0`
+        desc = ParameterDescriptor(dynamic_typing=True)
+        return float(self.declare_parameter(name, float(default), desc).value)
 
-        req = GetParameters.Request()
-        req.names = [self.robot_description_param]
-        fut = client.call_async(req)
-        rclpy.spin_until_future_complete(self, fut, timeout_sec=1.0)
+    def _on_set_parameters(self, params):
+        for p in params:
+            if p.name == "target_link":
+                if p.type_ != Parameter.Type.STRING or not p.value:
+                    return SetParametersResult(successful=False, reason="target_link must be a non-empty string")
+                self.target_link = p.value
+                self.prev_xyz = None  # bypass deadband on next tick
+                self.get_logger().info(f"target_link -> '{p.value}'")
+            elif p.name in ("offset_x", "offset_y", "offset_z"):
+                try:
+                    setattr(self, p.name, float(p.value))
+                except (TypeError, ValueError):
+                    return SetParametersResult(successful=False, reason=f"{p.name} must be numeric")
+                self.prev_xyz = None
+        return SetParametersResult(successful=True)
 
-        res = fut.result()
-        if res is None or not res.values:
-            return False
-
-        val = res.values[0]
-        if val.type != ParameterType.PARAMETER_STRING:
-            return False
-
-        urdf_xml = val.string_value
-        if not urdf_xml.strip():
-            return False
-
-        self._apply_limits_from_urdf(urdf_xml)
-        self.get_logger().info(
-            f"URDF read from param service: {self.robot_state_publisher_node}.{self.robot_description_param}"
-        )
-        return True
+    # -------------------------------------------------------------------- urdf
 
     def _on_urdf_msg(self, msg: StringMsg):
-        if self._limits_loaded:
-            return
-        if not msg.data.strip():
+        if self._limits_loaded or not msg.data.strip():
             return
         try:
             self._apply_limits_from_urdf(msg.data)
@@ -267,26 +226,29 @@ class LookAtLinkTarget(Node):
             self.get_logger().error(f"URDF topic parse failed: {e}")
 
     def _apply_limits_from_urdf(self, urdf_xml: str):
-        dbg = lambda s: self.get_logger().warn("[URDF DEBUG] " + s)
+        dbg = lambda s: self.get_logger().debug("[URDF] " + s)
 
         yaw_lim = parse_joint_limits_from_urdf(urdf_xml, self.yaw_joint, debug_log=dbg)
         pitch_lim = parse_joint_limits_from_urdf(urdf_xml, self.pitch_joint, debug_log=dbg)
 
+        m = self.limit_margin
         if yaw_lim is not None:
-            self.yaw_min, self.yaw_max = yaw_lim
+            self.yaw_min, self.yaw_max = yaw_lim[0] + m, yaw_lim[1] - m
         else:
             self.get_logger().warn(f"No URDF limits for {self.yaw_joint} (continuous/missing/parse).")
 
         if pitch_lim is not None:
-            self.pitch_min, self.pitch_max = pitch_lim
+            self.pitch_min, self.pitch_max = pitch_lim[0] + m, pitch_lim[1] - m
         else:
             self.get_logger().warn(f"No URDF limits for {self.pitch_joint} (continuous/missing/parse).")
 
         self.get_logger().info(
-            "URDF limits:\n"
+            f"URDF limits (margin {m:.3f} rad applied):\n"
             f"  {self.yaw_joint}:   [{self.yaw_min:.3f}, {self.yaw_max:.3f}]\n"
             f"  {self.pitch_joint}: [{self.pitch_min:.3f}, {self.pitch_max:.3f}]"
         )
+
+    # ----------------------------------------------------------------- publish
 
     @staticmethod
     def dist(a, b):
@@ -296,13 +258,36 @@ class LookAtLinkTarget(Node):
         msg = Float64MultiArray()
         msg.data = [float(yaw), float(pitch)]
         self.pub.publish(msg)
+        self._last_cmd = (yaw, pitch)
+        self._last_pub_t = time.monotonic()
+
+    def go_home(self):
+        """Publish the home pose once. Called from main() on shutdown."""
+        if not self.home_on_shutdown:
+            return
+        yaw = clamp(self.home_yaw, self.yaw_min, self.yaw_max)
+        pitch = clamp(self.home_pitch, self.pitch_min, self.pitch_max)
+        self.get_logger().info(f"Homing head: yaw={yaw:.3f} pitch={pitch:.3f}")
+        self.publish_target(yaw, pitch)
+        # Give DDS time to deliver before the publisher is destroyed.
+        time.sleep(self.home_settle_s)
+
+    # ------------------------------------------------------------------- timer
 
     def on_timer(self):
+        if self._limits_loaded and self._urdf_sub is not None:
+            self.destroy_subscription(self._urdf_sub)
+            self._urdf_sub = None
+
+        if not self.tf_buffer.can_transform(self.reference_frame, self.pivot_link, Time()):
+            self.get_logger().debug("Waiting for robot TF...", throttle_duration_sec=5.0)
+            return
+
         try:
-            tf_t = self.tf_buffer.lookup_transform(self.reference_frame, self.target_link, rclpy.time.Time())
-            tf_p = self.tf_buffer.lookup_transform(self.reference_frame, self.pivot_link, rclpy.time.Time())
+            tf_t = self.tf_buffer.lookup_transform(self.reference_frame, self.target_link, Time())
+            tf_p = self.tf_buffer.lookup_transform(self.reference_frame, self.pivot_link, Time())
         except Exception as e:
-            self.get_logger().warn(f"TF lookup failed: {e}")
+            self.get_logger().warn(f"TF lookup failed: {e}", throttle_duration_sec=2.0)
             return
 
         # target origin in reference
@@ -331,6 +316,8 @@ class LookAtLinkTarget(Node):
 
         xyz = (x, y, z)
         if self.prev_xyz is not None and self.dist(xyz, self.prev_xyz) < self.deadband_m:
+            if self._last_cmd is not None and time.monotonic() - self._last_pub_t >= self.keepalive_s:
+                self.publish_target(*self._last_cmd)
             return
         self.prev_xyz = xyz
 
@@ -346,68 +333,27 @@ class LookAtLinkTarget(Node):
         self.publish_target(yaw, pitch)
 
 
+def _raise_keyboard_interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
 def main():
-    from rclpy.executors import SingleThreadedExecutor
+    # Python owns the signals: Ctrl+C (SIGINT) and SIGTERM both unwind through `finally`,
+    # so go_home() always runs before the node is destroyed.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
-    rclpy.init()
     node = LookAtLinkTarget()
-    executor = SingleThreadedExecutor()
-    executor.add_node(node)
-
-    stop = {"flag": False}
-
-    def _request_stop(signum=None, frame=None):
-        if stop["flag"]:
-            return
-        stop["flag"] = True
-        try:
-            node.get_logger().info("Shutdown requested (Ctrl+C).")
-        except Exception:
-            pass
-        try:
-            if hasattr(node, "timer") and node.timer is not None:
-                node.timer.cancel()
-        except Exception:
-            pass
-        try:
-            executor.wake()
-        except Exception:
-            pass
-
-    signal.signal(signal.SIGINT, _request_stop)
-    signal.signal(signal.SIGTERM, _request_stop)
-
     try:
-        while rclpy.ok() and not stop["flag"]:
-            executor.spin_once(timeout_sec=0.2)
+        rclpy.spin(node)
     except KeyboardInterrupt:
-        _request_stop()
+        node.get_logger().info("Shutdown requested.")
     finally:
-        try:
-            if hasattr(node, "timer") and node.timer is not None:
-                node.timer.cancel()
-                node.destroy_timer(node.timer)
-        except Exception:
-            pass
-        try:
-            executor.remove_node(node)
-        except Exception:
-            pass
-        try:
-            node.destroy_node()
-        except Exception:
-            pass
-        try:
-            executor.shutdown()
-        except Exception:
-            pass
-        try:
-            if rclpy.ok():
-                rclpy.shutdown()
-        except Exception:
-            pass
+        node.timer.cancel()  # no more tracking targets after the home pose
+        node.go_home()
+        node.destroy_node()
+        rclpy.shutdown()
 
 
 if __name__ == "__main__":
     main()
-
